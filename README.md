@@ -15,16 +15,26 @@ Both supported profiles have now been tested directly with this ESPHome componen
 
 ## Versioning
 
-For installed/production devices, pin the component to a version ref instead of following `main`.
+The `main` branch contains the latest tested stable component. New features and fixes are developed in separate test branches and merged into `main` only after validation. Numbered releases provide a reproducible version and a rollback path.
 
 - `v1.0.0` — original A1 PRO MAX-only component; no `model` option.
 - `v2.0.0` — required `model` option and support for A1 PRO MAX + A1 Ultra.
 - `v2.1.0` — adds battery level/critical diagnostics from DP9, fixes A1 Ultra on-demand BLE connections when `auto_connect: false`, and is hardware-verified on A1 Ultra for lock, unlock, beep volume, and battery status.
-- `main` — development branch and may contain breaking changes.
+- `main` — latest tested stable version (currently equivalent to v2.1.0).
 
-ESPHome supports a branch or tag after `@` in a GitHub external-component source.
+### Recommended: stable branch
 
-Recommended:
+```yaml
+external_components:
+  - source: github://prokudin07/gimdow_ble@main
+    components: [ gimdow_ble ]
+```
+
+ESPHome fetches changes according to its external-component refresh interval. Updating the repository does not flash your ESP32 automatically; changes take effect after compiling and installing new firmware.
+
+### Fixed version / rollback
+
+For a production lock where reproducible builds are more important than tracking stable updates, pin a numbered release:
 
 ```yaml
 external_components:
@@ -32,15 +42,13 @@ external_components:
     components: [ gimdow_ble ]
 ```
 
-If an existing device is still using the old configuration and you do not want to migrate it yet:
+If an existing device still uses the original configuration without the `model` option, keep using `@v1.0.0` until you are ready to migrate.
 
-```yaml
-external_components:
-  - source: github://prokudin07/gimdow_ble@v1.0.0
-    components: [ gimdow_ble ]
-```
+Use test branches and `refresh: 0s` only when deliberately testing changes. Do not deploy experimental firmware on a lock without a reliable alternative way to enter.
 
-Do not use `refresh: 0s` with `main` on a production lock unless you deliberately want every new repository change to be pulled into the next compile.
+### ESPHome compatibility notice
+
+ESPHome 2026.12 defaults to ESP-IDF 6.x, which removes legacy cryptographic APIs used by v2.1.0. The stable branch is also affected. Support for ESP-IDF 6 is being investigated in [issue #2](https://github.com/prokudin07/gimdow_ble/issues/2). Until a compatible release is tested, use a previously working ESPHome/ESP-IDF combination.
 
 ## A1 PRO MAX example
 
@@ -60,7 +68,7 @@ ble_client:
     auto_connect: false
 
 external_components:
-  - source: github://prokudin07/gimdow_ble@v2.1.0
+  - source: github://prokudin07/gimdow_ble@main
     components: [ gimdow_ble ]
 
 lock:
@@ -111,7 +119,7 @@ ble_client:
     auto_connect: false
 
 external_components:
-  - source: github://prokudin07/gimdow_ble@v2.1.0
+  - source: github://prokudin07/gimdow_ble@main
     components: [ gimdow_ble ]
 
 lock:
