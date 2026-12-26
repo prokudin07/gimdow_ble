@@ -21,11 +21,18 @@
 #include <esp_gatt_common_api.h>
 #include <esp_gattc_api.h>
 #include <esp_system.h>
+#include <esp_random.h>
+#include <esp_idf_version.h>
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#include <psa/crypto.h>
+#include <esp_rom_md5.h>
+#else
 #include <mbedtls/aes.h>
 #include <mbedtls/base64.h>
 #include <mbedtls/md5.h>
 #include <mbedtls/version.h>
+#endif
 
 
 namespace esphome {
@@ -274,11 +281,29 @@ class GimdowBLELock :
         6
     );
 
-    this->md5_(
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    // ESP-IDF normally initializes PSA at startup; this also checks readiness.
+    const psa_status_t crypto_status = psa_crypto_init();
+    if (crypto_status != PSA_SUCCESS) {
+      ESP_LOGE(TAG, "PSA Crypto initialization failed: %d",
+               static_cast<int>(crypto_status));
+      this->mark_failed();
+      return;
+    }
+    ESP_LOGI(TAG, "Crypto backend: PSA Crypto");
+#else
+    ESP_LOGI(TAG, "Crypto backend: Mbed TLS");
+#endif
+
+    if (!this->md5_(
         this->local_key_.data(),
         this->local_key_.size(),
         this->login_key_.data()
-    );
+    )) {
+      ESP_LOGE(TAG, "Unable to calculate login key");
+      this->mark_failed();
+      return;
+    }
 
     if (this->model_ == GimdowModel::A1_ULTRA) {
       // FD50 DEVICE_INFO must fit in one ATT write. ESPHome/ESP-IDF will
@@ -755,7 +780,17 @@ class GimdowBLELock :
       size_t len,
       uint8_t out[16]
   ) {
-#if MBEDTLS_VERSION_NUMBER >= 0x03000000
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    // MD5 is required by the existing Tuya protocol, not a new design choice.
+    // Use ESP32 ROM, independent of the PSA algorithm configuration.
+    if (len > UINT32_MAX)
+      return false;
+    md5_context_t ctx;
+    esp_rom_md5_init(&ctx);
+    esp_rom_md5_update(&ctx, data, static_cast<uint32_t>(len));
+    esp_rom_md5_final(out, &ctx);
+    return true;
+#elif MBEDTLS_VERSION_NUMBER >= 0x03000000
     return mbedtls_md5(data, len, out) == 0;
 #else
     return mbedtls_md5_ret(data, len, out) == 0;
@@ -846,6 +881,74 @@ class GimdowBLELock :
   // AES CBC
   // ---------------------------------------------------------------------------
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+  static bool aes_psa_(
+      bool encrypt,
+      const uint8_t key[16],
+      const uint8_t iv[16],
+      const uint8_t *input,
+      size_t input_len,
+      std::vector<uint8_t> &output
+  ) {
+    output.clear();
+    if ((input_len % 16) != 0 || input_len > output.max_size() - 16)
+      return false;
+    if (input_len == 0)
+      return true;
+
+    // Tuya supplies its IV and zero-pads its own payload. The ciphertext
+    // must contain neither an extra IV nor PKCS#7 padding.
+    constexpr psa_algorithm_t algorithm = PSA_ALG_CBC_NO_PADDING;
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+    psa_set_key_bits(&attributes, 128);
+    psa_set_key_usage_flags(&attributes,
+                            encrypt ? PSA_KEY_USAGE_ENCRYPT : PSA_KEY_USAGE_DECRYPT);
+    psa_set_key_algorithm(&attributes, algorithm);
+
+    // Allocate before importing the temporary key; leave room for buffering.
+    output.resize(input_len + 16);
+    psa_key_id_t key_id = PSA_KEY_ID_NULL;
+    psa_status_t status = psa_import_key(&attributes, key, 16, &key_id);
+    psa_reset_key_attributes(&attributes);
+    if (status != PSA_SUCCESS) {
+      ESP_LOGE(TAG, "PSA AES key import failed: %d", static_cast<int>(status));
+      output.clear();
+      return false;
+    }
+
+    psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
+    size_t written = 0;
+    size_t final_written = 0;
+    status = encrypt ? psa_cipher_encrypt_setup(&op, key_id, algorithm)
+                     : psa_cipher_decrypt_setup(&op, key_id, algorithm);
+    if (status == PSA_SUCCESS)
+      status = psa_cipher_set_iv(&op, iv, 16);
+    if (status == PSA_SUCCESS)
+      status = psa_cipher_update(&op, input, input_len,
+                                 output.data(), output.size(), &written);
+    if (status == PSA_SUCCESS)
+      status = psa_cipher_finish(&op, output.data() + written,
+                                 output.size() - written, &final_written);
+
+    // Abort also works after a successful finish. Always release the
+    // transient key, including every setup/update/finish error path.
+    const psa_status_t abort_status = psa_cipher_abort(&op);
+    const psa_status_t destroy_status = psa_destroy_key(key_id);
+
+    if (status != PSA_SUCCESS || abort_status != PSA_SUCCESS ||
+        destroy_status != PSA_SUCCESS || written + final_written != input_len) {
+      ESP_LOGE(TAG, "PSA AES failed: op=%d abort=%d destroy=%d",
+               static_cast<int>(status), static_cast<int>(abort_status),
+               static_cast<int>(destroy_status));
+      output.clear();
+      return false;
+    }
+    output.resize(input_len);
+    return true;
+  }
+#endif
+
   static bool aes_encrypt_(
       const uint8_t key[16],
       const uint8_t iv_in[16],
@@ -855,6 +958,9 @@ class GimdowBLELock :
     if ((plain.size() % 16) != 0)
       return false;
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    return aes_psa_(true, key, iv_in, plain.data(), plain.size(), encrypted);
+#else
     encrypted.resize(plain.size());
 
     uint8_t iv[16];
@@ -880,6 +986,7 @@ class GimdowBLELock :
     mbedtls_aes_free(&aes);
 
     return ret == 0;
+#endif
   }
 
 
@@ -893,6 +1000,9 @@ class GimdowBLELock :
     if ((encrypted_len % 16) != 0)
       return false;
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    return aes_psa_(false, key, iv_in, encrypted, encrypted_len, plain);
+#else
     plain.resize(encrypted_len);
 
     uint8_t iv[16];
@@ -918,6 +1028,7 @@ class GimdowBLELock :
     mbedtls_aes_free(&aes);
 
     return ret == 0;
+#endif
   }
 
 
@@ -1512,6 +1623,42 @@ class GimdowBLELock :
   // Ultra unlock helper
   // ---------------------------------------------------------------------------
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+  static bool decode_base64_(
+      const std::string &encoded,
+      std::vector<uint8_t> &decoded,
+      size_t &decoded_len
+  ) {
+    // ESPHome's helper stops on the first invalid character, so validate
+    // the complete standard Base64 string before accepting its output.
+    std::string normalized;
+    normalized.reserve(encoded.size());
+    size_t padding = 0;
+    for (unsigned char c : encoded) {
+      if (c == ' ' || c == '\r' || c == '\n')
+        continue;
+      if (c == '=') {
+        if (++padding > 2)
+          return false;
+      } else {
+        const bool valid = (c >= 'A' && c <= 'Z') ||
+                           (c >= 'a' && c <= 'z') ||
+                           (c >= '0' && c <= '9') || c == '+' || c == '/';
+        if (!valid || padding != 0)
+          return false;
+      }
+      normalized.push_back(static_cast<char>(c));
+    }
+    if (normalized.empty() || (normalized.size() % 4) != 0)
+      return false;
+    const size_t expected = (normalized.size() / 4) * 3 - padding;
+    if (expected > decoded.size())
+      return false;
+    decoded_len = esphome::base64_decode(normalized, decoded.data(), decoded.size());
+    return decoded_len == expected;
+  }
+#endif
+
   bool build_ultra_unlock_payload_(std::vector<uint8_t> &payload) {
     if (this->ble_unlock_check_.empty()) {
       ESP_LOGE(TAG, "ble_unlock_check is missing");
@@ -1524,7 +1671,10 @@ class GimdowBLELock :
     std::vector<uint8_t> decoded(decoded_capacity);
     size_t decoded_len = 0;
 
-    int ret = mbedtls_base64_decode(
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    const bool decoded_ok = decode_base64_(this->ble_unlock_check_, decoded, decoded_len);
+#else
+    const int ret = mbedtls_base64_decode(
         decoded.data(),
         decoded.size(),
         &decoded_len,
@@ -1534,11 +1684,13 @@ class GimdowBLELock :
         this->ble_unlock_check_.size()
     );
 
-    if (ret != 0 || decoded_len < 19) {
+    const bool decoded_ok = ret == 0;
+#endif
+
+    if (!decoded_ok || decoded_len < 19) {
       ESP_LOGE(
           TAG,
-          "Invalid ble_unlock_check (base64 decode=%d len=%u)",
-          ret,
+          "Invalid ble_unlock_check (base64 len=%u)",
           static_cast<unsigned>(decoded_len)
       );
       return false;
