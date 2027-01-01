@@ -20,7 +20,8 @@ The `main` branch contains the latest tested stable component. New features and 
 - `v1.0.0` — original A1 PRO MAX-only component; no `model` option.
 - `v2.0.0` — required `model` option and support for A1 PRO MAX + A1 Ultra.
 - `v2.1.0` — adds battery level/critical diagnostics from DP9, fixes A1 Ultra on-demand BLE connections when `auto_connect: false`, and is hardware-verified on A1 Ultra for lock, unlock, beep volume, and battery status.
-- `main` — latest tested stable version (currently equivalent to v2.1.0).
+- `v2.2.0` — supports ESP-IDF 6.x (ESPHome 2026.12) via PSA Crypto, while preserving the Mbed TLS backend on ESP-IDF 5.x. Hardware tested on A1 PRO MAX and A1 Ultra.
+- `main` — latest tested stable version (currently equivalent to v2.2.0).
 
 ### Recommended: stable branch
 
@@ -46,9 +47,9 @@ If an existing device still uses the original configuration without the `model` 
 
 Use test branches and `refresh: 0s` only when deliberately testing changes. Do not deploy experimental firmware on a lock without a reliable alternative way to enter.
 
-### ESPHome compatibility notice
+### ESPHome compatibility
 
-ESPHome 2026.12 defaults to ESP-IDF 6.x, which removes legacy cryptographic APIs used by v2.1.0. The stable branch is also affected. Support for ESP-IDF 6 is being investigated in [issue #2](https://github.com/prokudin07/gimdow_ble/issues/2). Until a compatible release is tested, use a previously working ESPHome/ESP-IDF combination.
+Starting with v2.2.0, the component automatically selects PSA Crypto on ESP-IDF 6.x and the existing Mbed TLS backend on ESP-IDF 5.x. No lock configuration changes are required when upgrading from v2.1.0. The build issue reported in [issue #2](https://github.com/prokudin07/gimdow_ble/issues/2) is fixed. ESPHome 2026.12.0 builds were verified on `esp32dev` and `wt32-eth01`; ESPHome 2026.12.3 was independently confirmed on WT32-ETH01 with A1 PRO MAX.
 
 ## A1 PRO MAX example
 
